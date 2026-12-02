@@ -6,12 +6,14 @@
 # ///
 
 import fileinput
+import hashlib
 import json
+import os
 import pathlib
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain
-from operator import contains
 from typing import TypedDict
 
 # USAGE:
@@ -84,6 +86,20 @@ class Unit:
             if any(s.path == stack_path.parent for s in ALL_STACKS):
                 out.add(str(stack_path.relative_to(self.path, walk_up=True)))
 
+        if ".terragrunt-stack" in self.path.parts:
+            # Only trigger on template files whose contents match a file in this
+            # unit, i.e. templates that actually render into it
+            unit_root = pathlib.Path(self.path)
+            if unit_root.is_dir():
+                unit_hashes = {
+                    hashlib.md5(p.read_bytes()).hexdigest()
+                    for p in unit_root.rglob("*")
+                    if p.is_file()
+                }
+                for template, digest in _template_files():
+                    if digest in unit_hashes:
+                        out.add(str(template.relative_to(self.path, walk_up=True)))
+
         return list(out)  # sets are not json serializable
 
     def atlantis_project_format(self) -> AtlantisProjectDict:
@@ -118,29 +134,42 @@ class Unit:
 
 ALL_STACKS: list[Unit] = []
 ALL_UNITS: list[Unit] = []
+# Comma-separated dirs holding units/stacks; override if they live elsewhere
+TEMPLATE_DIRS = tuple(
+    d.strip()
+    for d in os.environ.get("TERRAGRUNT_TEMPLATE_DIRS", "terragrunt-units,terragrunt-stacks").split(",")
+    if d.strip()
+)
+
+
+@lru_cache
+def _template_files() -> tuple[tuple[pathlib.PurePath, str], ...]:
+    """Hash every file under TEMPLATE_DIRS once; return (path, md5) pairs."""
+    files: list[tuple[pathlib.PurePath, str]] = []
+    for d in TEMPLATE_DIRS:
+        root = pathlib.Path(d)
+        if root.is_dir():
+            files += [(p, hashlib.md5(p.read_bytes()).hexdigest()) for p in root.rglob("*") if p.is_file()]
+    return tuple(files)
 
 
 def generate_atlantis_config(terragrunt_find_output: list[Unit]) -> str:
     "Take deserialized output from `terragrunt find --json --dependencies --include --reading` and print out the Atlantis config for it"
 
-    # Remove files in "terragrunt-units" dir
-    no_terragrunt_units = list(
+    # Remove files in the template dirs (units/stacks templates are not deployable projects)
+    no_template_units = list(
         filter(
-            lambda u: (
-                not any(
-                    contains(p, "terragrunt-units") for p in map(str, u.path.parents)
-                )
-            ),
+            lambda u: not any(d in u.path.parts for d in TEMPLATE_DIRS),
             terragrunt_find_output,
         )
     )
     # Ensure it's only units; no stacks
-    no_stacks = filter(lambda u: u.type == "unit", no_terragrunt_units)
+    no_stacks = filter(lambda u: u.type == "unit", no_template_units)
 
     global ALL_UNITS
     global ALL_STACKS
     ALL_UNITS = list(no_stacks)  # eagerly load the list
-    ALL_STACKS = list(filter(lambda u: u.type == "stack", no_terragrunt_units))
+    ALL_STACKS = list(filter(lambda u: u.type == "stack", no_template_units))
 
     # the thing we're outputting
     out: AtlantisConfigDict = {
