@@ -91,10 +91,16 @@ class Unit:
             # unit, i.e. templates that actually render into it
             unit_root = pathlib.Path(self.path)
             if unit_root.is_dir():
+                unit_files = [p for p in unit_root.rglob("*") if p.is_file()]
+                # trigger for parent stack files
+                unit_files += [
+                    stack_file
+                    for parent in unit_root.parents
+                    if parent.parent.name == ".terragrunt-stack"
+                    and (stack_file := parent / "terragrunt.stack.hcl").is_file()
+                ]
                 unit_hashes = {
-                    hashlib.md5(p.read_bytes()).hexdigest()
-                    for p in unit_root.rglob("*")
-                    if p.is_file()
+                    hashlib.md5(p.read_bytes()).hexdigest() for p in unit_files
                 }
                 for template, digest in _template_files():
                     if digest in unit_hashes:
@@ -137,7 +143,9 @@ ALL_UNITS: list[Unit] = []
 # Comma-separated dirs holding units/stacks; override if they live elsewhere
 TEMPLATE_DIRS = tuple(
     d.strip()
-    for d in os.environ.get("TERRAGRUNT_TEMPLATE_DIRS", "terragrunt-units,terragrunt-stacks").split(",")
+    for d in os.environ.get(
+        "TERRAGRUNT_TEMPLATE_DIRS", "terragrunt-units,terragrunt-stacks"
+    ).split(",")
     if d.strip()
 )
 
@@ -149,7 +157,11 @@ def _template_files() -> tuple[tuple[pathlib.PurePath, str], ...]:
     for d in TEMPLATE_DIRS:
         root = pathlib.Path(d)
         if root.is_dir():
-            files += [(p, hashlib.md5(p.read_bytes()).hexdigest()) for p in root.rglob("*") if p.is_file()]
+            files += [
+                (p, hashlib.md5(p.read_bytes()).hexdigest())
+                for p in root.rglob("*")
+                if p.is_file()
+            ]
     return tuple(files)
 
 
